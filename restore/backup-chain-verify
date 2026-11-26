@@ -22,7 +22,7 @@ if [ -d "$payload/files" ]; then found=1; fi
 [ "$found" -eq 1 ] || die 'archive contains no backup data'
 if [ "$check_pg" -eq 1 ] && [ -f "$payload/postgresql.sql" ]; then
   command -v docker >/dev/null 2>&1 || die 'docker is required for --check-postgres'
-  docker run --rm -i postgres:17 sh -c 'set -eu; initdb -D /tmp/pgdata >/dev/null; pg_ctl -D /tmp/pgdata -o "-c listen_addresses=\x27\x27" -w start >/dev/null; createdb verify_db; psql -v ON_ERROR_STOP=1 -d verify_db; count=$(psql -d verify_db -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN (\x27pg_catalog\x27,\x27information_schema\x27)"); [ "$count" -gt 0 ]' < "$payload/postgresql.sql" >/dev/null || die 'PostgreSQL restore verification failed'
+  docker run --rm -i --user postgres "${BC_PG_IMAGE:-postgres:17-alpine}" sh -c 'set -eu; export PGHOST=/tmp; initdb -D /tmp/pgdata >/dev/null 2>&1; pg_ctl -D /tmp/pgdata -o "-c listen_addresses= -k /tmp" -w start >/dev/null; createdb verify_db; psql -q -v ON_ERROR_STOP=1 -d verify_db >/dev/null; count=$(psql -d verify_db -Atc "SELECT count(*) FROM pg_stat_user_tables"); [ "$count" -gt 0 ]' < "$payload/postgresql.sql" >/dev/null || die 'PostgreSQL restore verification failed'
   printf '%s\n' 'PostgreSQL restore check passed.'
 fi
 printf '%s\n' 'Backup archive and dump checks passed.'

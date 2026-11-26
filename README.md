@@ -1,6 +1,6 @@
 # backup-chain
 
-Encrypted backups for a small server, copied along **server → home computer → NAS**. The server encrypts each archive to an age recipient; only the owner keeps the identity needed to decrypt it. The pull job verifies the archive hash and alerts when the newest server backup is too old.
+Encrypted backups for a small server, copied along **server → home computer → NAS**. The server encrypts each archive to an age recipient; only the owner keeps the identity needed to decrypt it. The pull job verifies the archive hash and alerts you when the newest backup is too old **or when the pull itself fails** (server down, hash mismatch, NAS unreachable): silence never means "all good".
 
 ## Threat model
 
@@ -48,7 +48,7 @@ KEEP_DAYS=30
 MAX_AGE_HOURS=30
 ```
 
-The pull host needs SSH key access to the server and the NAS when `NAS_SSH` is set. A mounted `NAS_PATH` must already exist. Configure `ALERT_CMD` to invoke an installed notification helper (including a Telegram client, if desired); the alert text is passed as its first argument. Without `ALERT_CMD`, stale-backup alerts are written to stderr. Age is calculated from the UTC timestamp in the archive filename, so keep the server and pull host clocks synchronized. Do not put secrets in a shell-sourced config.
+The pull host needs SSH key access to the server and the NAS when `NAS_SSH` is set. A mounted `NAS_PATH` must already exist. Alerts: set `BC_TELEGRAM_TOKEN` and `BC_TELEGRAM_CHAT` in the environment of the pull job for Telegram (the token is handed to curl through stdin, so it never appears in `ps`), and/or `ALERT_CMD` in the config, which gets the alert text as its first argument. Alerts are always written to stderr too. Age is calculated from the UTC timestamp in the archive filename, so keep the server and pull host clocks synchronized. Do not put secrets in a shell-sourced config.
 
 Run `backup-chain-make` on the server, then `backup-chain-pull` at home. The latest pointer contains the archive filename and its SHA-256 digest. Example schedules are in `examples/` for systemd, launchd, and systemd user timers.
 
@@ -71,7 +71,7 @@ cd /path/to/backup-chain
 sh tests/run.sh
 ```
 
-The suite is offline and uses PATH stubs for `age`, `ssh`, `rsync`, and `pg_dump`. ShellCheck can be run separately with `shellcheck server/backup-chain-make pull/backup-chain-pull restore/backup-chain-verify tests/run.sh`.
+The suite is offline: it uses the real `age` (install it first) and PATH stubs for `ssh`, `rsync`, `pg_dump` and `curl`. It checks that no plaintext reaches the server's output directory, that a tampered hash, an old backup and an unreachable server each raise an alert, and that the Telegram token stays off the command line. `restore/backup-chain-verify --check-postgres` restores the dump into a throwaway `postgres:17-alpine` container (override with `BC_PG_IMAGE`). ShellCheck can be run separately with `shellcheck server/backup-chain-make pull/backup-chain-pull restore/backup-chain-verify tests/run.sh`.
 
 ## Кратко по-русски
 

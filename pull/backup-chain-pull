@@ -2,7 +2,19 @@
 set -eu
 umask 077
 CONFIG=${BC_CONFIG:-"${HOME:-}/.config/backup-chain.conf"}
-die() { printf '%s\n' "backup-chain-pull: $*" >&2; exit 1; }
+ALERTS_READY=0
+# Alerts go to ALERT_CMD (gets the message as $1) and/or Telegram (BC_TELEGRAM_TOKEN, BC_TELEGRAM_CHAT).
+alert() {
+  printf '%s\n' "$1" >&2
+  [ -z "${ALERT_CMD:-}" ] || sh -c "$ALERT_CMD"' "$1"' backup-chain-alert "$1" || :
+  if [ -n "${BC_TELEGRAM_TOKEN:-}" ] && [ -n "${BC_TELEGRAM_CHAT:-}" ]; then
+    # the token goes through stdin, so it never shows up in `ps`
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$BC_TELEGRAM_TOKEN" |
+      curl -fsS -K - --data-urlencode "chat_id=$BC_TELEGRAM_CHAT" --data-urlencode "text=$1" >/dev/null || :
+  fi
+}
+# Once the config is read, every failure (server down, bad hash) is an alert, not only a log line.
+die() { if [ "$ALERTS_READY" = 1 ]; then alert "backup-chain-pull failed: $*"; else printf '%s\n' "backup-chain-pull: $*" >&2; fi; exit 1; }
 trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 [ -r "$CONFIG" ] || die "cannot read config: $CONFIG"
 SERVER='' REMOTE_DIR='' LOCAL_DIR='' NAS_PATH='' NAS_SSH='' MAX_AGE_HOURS=36 KEEP_DAYS=14 ALERT_CMD=''
@@ -24,6 +36,7 @@ done < "$CONFIG"
 [ -n "$SERVER" ] && [ -n "$REMOTE_DIR" ] && [ -n "$LOCAL_DIR" ] || die 'SERVER, REMOTE_DIR and LOCAL_DIR are required'
 case $KEEP_DAYS:$MAX_AGE_HOURS in *[!0-9:]*) die 'KEEP_DAYS and MAX_AGE_HOURS must be integers';; esac
 [ "$KEEP_DAYS" -gt 0 ] && [ "$MAX_AGE_HOURS" -gt 0 ] || die 'KEEP_DAYS and MAX_AGE_HOURS must be positive'
+ALERTS_READY=1
 mkdir -p "$LOCAL_DIR"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/backup-chain-pull.XXXXXX") || die 'mktemp failed'
 trap 'rm -rf "$tmp"' 0
@@ -46,7 +59,7 @@ else actual=$(shasum -a 256 "$tmp/$name" | awk '{print $1}'); fi
 now=$(date +%s)
 stamp=${name%%.*}
 case $stamp in ????????T??????Z) :;; *) die 'backup filename has invalid timestamp';; esac
-backup_epoch=$(date -u -j -f '%Y%m%dT%H%M%SZ' "$stamp" +%s 2>/dev/null || date -u -d "${stamp%Z}" +%s 2>/dev/null) || die 'cannot parse backup timestamp'
+backup_epoch=$(date -u -j -f '%Y%m%dT%H%M%SZ' "$stamp" +%s 2>/dev/null || date -u -d "$(printf '%s' "$stamp" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3 \4:\5:\6/')" +%s 2>/dev/null) || die 'cannot parse backup timestamp'
 age_seconds=$((now - backup_epoch))
 [ "$age_seconds" -ge 0 ] || age_seconds=0
 mkdir -p "$LOCAL_DIR"
@@ -55,16 +68,17 @@ mv "$LOCAL_DIR/$name.tmp" "$LOCAL_DIR/$name"
 printf '%s %s\n' "$name" "$expected" > "$LOCAL_DIR/latest.tmp"
 mv "$LOCAL_DIR/latest.tmp" "$LOCAL_DIR/latest"
 if [ -n "$NAS_PATH" ]; then
-  if [ -n "$NAS_SSH" ]; then rsync -a "$LOCAL_DIR/$name" "$NAS_SSH:$NAS_PATH/"; else
+  if [ -n "$NAS_SSH" ]; then
+    rsync -a "$LOCAL_DIR/$name" "$LOCAL_DIR/latest" "$NAS_SSH:$NAS_PATH/" || die 'NAS copy failed'
+  else
     [ -d "$NAS_PATH" ] || die 'NAS_PATH is not a mounted directory'
-    cp "$LOCAL_DIR/$name" "$NAS_PATH/$name.tmp" && mv "$NAS_PATH/$name.tmp" "$NAS_PATH/$name"
+    { cp "$LOCAL_DIR/$name" "$NAS_PATH/$name.tmp" && mv "$NAS_PATH/$name.tmp" "$NAS_PATH/$name" &&
+      cp "$LOCAL_DIR/latest" "$NAS_PATH/latest.tmp" && mv "$NAS_PATH/latest.tmp" "$NAS_PATH/latest"; } || die 'NAS copy failed'
   fi
-  if [ -n "$NAS_SSH" ]; then rsync -a "$LOCAL_DIR/latest" "$NAS_SSH:$NAS_PATH/"; else cp "$LOCAL_DIR/latest" "$NAS_PATH/latest.tmp" && mv "$NAS_PATH/latest.tmp" "$NAS_PATH/latest"; fi
 fi
 find "$LOCAL_DIR" -type f -name '*.tar.gz.age' ! -name "$name" -mtime "+$KEEP_DAYS" -exec rm -f {} \;
 if [ "$age_seconds" -gt "$((MAX_AGE_HOURS * 3600))" ]; then
   age_hours=$((age_seconds / 3600))
   message="backup-chain: latest backup is ${age_hours}h old (limit ${MAX_AGE_HOURS}h)"
-  if [ -n "$ALERT_CMD" ]; then sh -c "$ALERT_CMD" -- "$message"
-  else printf '%s\n' "$message" >&2; fi
+  alert "$message"
 fi

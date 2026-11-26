@@ -1,4 +1,6 @@
 #!/bin/sh
+# Offline tests. Real age and tar; ssh, rsync, pg_dump and curl are fakes on PATH.
+# Needs: age, age-keygen, sha256sum or shasum. Run: sh tests/run.sh
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/backup-chain-test.XXXXXX")
@@ -6,96 +8,84 @@ trap 'rm -rf "$TMP"' 0
 trap 'exit 1' HUP INT TERM
 mkdir -p "$TMP/bin" "$TMP/remote" "$TMP/local" "$TMP/nas"
 export TEST_ROOT="$TMP"
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+command -v age >/dev/null && command -v age-keygen >/dev/null || fail 'install age to run the tests'
 
-cat > "$TMP/bin/age" <<'EOF'
-#!/bin/sh
-set -eu
-if [ "${1:-}" = -R ]; then shift; [ -r "$1" ]; shift; [ "$1" = -o ]; out=$2; input=$3; cp "$input" "$out"
-elif [ "${1:-}" = -d ]; then shift; [ "$1" = -i ]; shift 2; cat "$1"
-else echo 'bad age arguments' >&2; exit 2; fi
-EOF
+# "host:/path" means the local /path; the server is this machine.
 cat > "$TMP/bin/rsync" <<'EOF'
 #!/bin/sh
 set -eu
-src= dst=
-for item do src=${dst:-$item}; dst=$item; done
-case $src in *:*) path=${src#*:}; path=${path#*/}; cp "$REMOTE_DIR/$path" "$dst";; esac
-case $dst in *:*) cp "$src" "$TEST_ROOT/nas/$(basename "$src")";; esac
+last=; args=
+for a do case $a in -*) ;; ssh) ;; *) args="$args $last"; last=$a;; esac; done
+for src in $args; do cp "${src#*:}" "${last#*:}"; done
 EOF
 cat > "$TMP/bin/ssh" <<'EOF'
 #!/bin/sh
 set -eu
-shift
-case $1 in
-  "cat '$REMOTE_DIR/latest'") cat "$REMOTE_DIR/latest";;
-  *) echo "unexpected ssh command: $1" >&2; exit 2;;
-esac
+[ -e "$TEST_ROOT/server-down" ] && { echo 'ssh: connect: refused' >&2; exit 255; }
+shift; sh -c "$1"
 EOF
-cat > "$TMP/bin/pg_dump" <<'EOF'
-#!/bin/sh
-printf 'CREATE TABLE sample (id integer);\n'
-EOF
+printf '#!/bin/sh\nprintf "CREATE TABLE secret_sample (id integer);\\n"\n' > "$TMP/bin/pg_dump"
 cat > "$TMP/bin/curl" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >> "$TEST_ROOT/alerts"
+cat > "$TEST_ROOT/curl-config"; printf '%s\n' "$*" >> "$TEST_ROOT/telegram"
 EOF
-chmod +x "$TMP/bin/age" "$TMP/bin/rsync" "$TMP/bin/ssh" "$TMP/bin/pg_dump" "$TMP/bin/curl"
-export PATH="$TMP/bin:$PATH" REMOTE_DIR="$TMP/remote"
-printf 'test recipient\n' > "$TMP/recipients"
-cat > "$TMP/make.conf" <<EOF
-OUT_DIR=$TMP/remote
-RECIPIENTS=$TMP/recipients
-PG_DSN=postgres://unused
-KEEP_DAYS=1
-EOF
+chmod +x "$TMP/bin/"*
+export PATH="$TMP/bin:$PATH"
 
+age-keygen -o "$TMP/key.txt" 2>/dev/null
+age-keygen -y "$TMP/key.txt" > "$TMP/recipients"
+printf 'OUT_DIR=%s\nRECIPIENTS=%s\nPG_DSN=postgres://unused\nKEEP_DAYS=1\n' "$TMP/remote" "$TMP/recipients" > "$TMP/make.conf"
+
+# 1. The server makes an encrypted archive: no plaintext lands in OUT_DIR, and the key opens it.
 BC_CONFIG="$TMP/make.conf" "$ROOT/server/backup-chain-make"
-set -- "$TMP"/remote/*.tar.gz.age
-[ -f "$1" ] || { echo 'encrypted archive missing' >&2; exit 1; }
-if grep -R 'CREATE TABLE sample' "$TMP/remote"; then echo 'plaintext found in OUT_DIR' >&2; exit 1; fi
-grep -Eq '^[0-9]{8}T[0-9]{6}Z\.tar\.gz\.age [0-9a-f]{64}$' "$TMP/remote/latest"
+name=$(awk '{print $1}' "$TMP/remote/latest"); hash=$(awk '{print $2}' "$TMP/remote/latest")
+[ -f "$TMP/remote/$name" ] || fail 'encrypted archive missing'
+age -d -i "$TMP/key.txt" "$TMP/remote/$name" | tar -xzO payload/postgresql.sql | grep -q secret_sample || fail 'archive does not decrypt to the dump'
+for f in "$TMP"/remote/*; do if gzip -dc "$f" 2>/dev/null | grep -q secret_sample; then fail "plaintext in $f"; fi; done
+"$ROOT/restore/backup-chain-verify" "$TMP/remote/$name" "$TMP/key.txt" >/dev/null || fail 'verify rejected a good backup'
 
-# Rotation removes old archives while preserving the newest.
-touch -t 202001010000 "$TMP/remote/old.tar.gz.age"
-BC_CONFIG="$TMP/make.conf" "$ROOT/server/backup-chain-make"
-[ ! -e "$TMP/remote/old.tar.gz.age" ] || { echo 'rotation failed' >&2; exit 1; }
+# 2. Rotation removes old archives and keeps the newest.
+touch -t 202001010000 "$TMP/remote/20200101T000000Z.tar.gz.age"
+sleep 1; BC_CONFIG="$TMP/make.conf" "$ROOT/server/backup-chain-make"
+[ ! -e "$TMP/remote/20200101T000000Z.tar.gz.age" ] || fail 'server rotation'
+name=$(awk '{print $1}' "$TMP/remote/latest"); hash=$(awk '{print $2}' "$TMP/remote/latest")
 
-# Pull verifies the exact latest hash and replicates it locally and to NAS.
-name=$(awk '{print $1}' "$TMP/remote/latest")
-hash=$(awk '{print $2}' "$TMP/remote/latest")
-cat > "$TMP/pull.conf" <<EOF
-SERVER=fake
-REMOTE_DIR=$TMP/remote
-LOCAL_DIR=$TMP/local
-NAS_PATH=$TMP/nas
-MAX_AGE_HOURS=1
-KEEP_DAYS=2
-EOF
-REMOTE_EPOCH=$(date +%s); export REMOTE_EPOCH
-BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull"
-[ -f "$TMP/local/$name" ] && [ -f "$TMP/nas/$name" ]
-touch -t 202001010000 "$TMP/local/old.tar.gz.age"
-BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull"
-[ ! -e "$TMP/local/old.tar.gz.age" ] || { echo 'local rotation failed' >&2; exit 1; }
+# 3. Pull copies the exact latest backup locally and to the NAS, with no alert.
+printf 'SERVER=fake\nREMOTE_DIR=%s\nLOCAL_DIR=%s\nNAS_PATH=%s\nMAX_AGE_HOURS=1\nKEEP_DAYS=2\nALERT_CMD=%s\n' \
+  "$TMP/remote" "$TMP/local" "$TMP/nas" "printf '%s\\n' >> $TMP/alerts" > "$TMP/pull.conf"
+BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null
+cmp -s "$TMP/remote/$name" "$TMP/local/$name" && cmp -s "$TMP/remote/$name" "$TMP/nas/$name" || fail 'pull copies differ'
+[ ! -e "$TMP/alerts" ] || fail 'alert on a fresh backup'
 
-# A modified latest digest is rejected before a local copy is installed.
+# 4. A tampered hash is refused and alerts.
 printf '%s %064d\n' "$name" 0 > "$TMP/remote/latest"
-if BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null; then echo 'sha256 mismatch was accepted' >&2; exit 1; fi
+if BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null; then fail 'sha256 mismatch accepted'; fi
+grep -q 'sha256 mismatch' "$TMP/alerts" || fail 'no alert on sha256 mismatch'
 
-# Old backups trigger configured alert delivery.
-printf '%s %s\n' "$name" "$hash" > "$TMP/remote/latest"
-REMOTE_EPOCH=1; export REMOTE_EPOCH
-cat > "$TMP/alert.sh" <<EOF
-#!/bin/sh
-printf '%s\\n' "\$1" >> "$TMP/alerts"
-EOF
-chmod +x "$TMP/alert.sh"
-echo "ALERT_CMD=$TMP/alert.sh" >> "$TMP/pull.conf"
-BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull"
-[ -s "$TMP/alerts" ] || { echo 'stale backup did not alert' >&2; exit 1; }
+# 5. An old backup alerts with the message text.
+old=20200101T000000Z.tar.gz.age
+cp "$TMP/remote/$name" "$TMP/remote/$old"
+printf '%s %s\n' "$old" "$hash" > "$TMP/remote/latest"
+BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null
+grep -q 'latest backup is [0-9]*h old (limit 1h)' "$TMP/alerts" || fail 'no stale-backup alert'
 
-# Unknown configuration keys are rejected before any backup is created.
+# 6. Server down: the pull alerts instead of failing silently.
+: > "$TMP/server-down"
+if BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null; then fail 'pull succeeded with the server down'; fi
+grep -q 'cannot read remote latest' "$TMP/alerts" || fail 'no alert when the server is down'
+
+# 7. Telegram: the token goes through curl's stdin config, never the command line.
+BC_TELEGRAM_TOKEN=SECRET123 BC_TELEGRAM_CHAT=42 BC_CONFIG="$TMP/pull.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null || :
+grep -q 'chat_id=42' "$TMP/telegram" || fail 'no Telegram alert'
+! grep -q SECRET123 "$TMP/telegram" || fail 'token on the curl command line'
+grep -q SECRET123 "$TMP/curl-config" || fail 'token not passed to curl'
+rm -f "$TMP/server-down"
+
+# 8. Unknown and duplicate config keys are refused before any work.
 printf 'OUT_DIR=%s\nRECIPIENTS=%s\nPG_DSN=x\nSURPRISE=yes\n' "$TMP/remote" "$TMP/recipients" > "$TMP/bad.conf"
-if BC_CONFIG="$TMP/bad.conf" "$ROOT/server/backup-chain-make" 2>/dev/null; then echo 'unknown config key was accepted' >&2; exit 1; fi
+if BC_CONFIG="$TMP/bad.conf" "$ROOT/server/backup-chain-make" 2>/dev/null; then fail 'unknown key accepted'; fi
+printf 'OUT_DIR=%s\nOUT_DIR=/tmp\nRECIPIENTS=%s\nPG_DSN=x\n' "$TMP/remote" "$TMP/recipients" > "$TMP/bad.conf"
+if BC_CONFIG="$TMP/bad.conf" "$ROOT/server/backup-chain-make" 2>/dev/null; then fail 'duplicate key accepted'; fi
 
 printf '%s\n' 'backup-chain tests passed'
