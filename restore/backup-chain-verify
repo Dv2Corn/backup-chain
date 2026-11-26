@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+umask 077
+die() { printf '%s\n' "backup-chain-verify: $*" >&2; exit 1; }
+[ "$#" -ge 2 ] || die 'usage: backup-chain-verify BACKUP.age RECIPIENT-KEY-FILE [--check-postgres]'
+backup=$1; key=$2; shift 2
+check_pg=0
+if [ "${1:-}" = --check-postgres ]; then check_pg=1; shift; fi
+[ "$#" -eq 0 ] || die 'unknown argument'
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/backup-chain-verify.XXXXXX") || die 'mktemp failed'
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+if [ "$key" = - ]; then age -d -i /dev/stdin "$backup" > "$tmp/archive.tar.gz"; else age -d -i "$key" "$backup" > "$tmp/archive.tar.gz"; fi
+tar -tzf "$tmp/archive.tar.gz" >/dev/null || die 'archive is unreadable'
+tar -xzf "$tmp/archive.tar.gz" -C "$tmp"
+payload=$tmp/payload
+[ -d "$payload" ] || die 'archive does not contain payload'
+found=0
+if [ -f "$payload/postgresql.sql" ]; then [ -s "$payload/postgresql.sql" ] || die 'PostgreSQL dump is empty'; found=1; fi
+if [ -f "$payload/sqlite.db" ]; then [ -s "$payload/sqlite.db" ] || die 'SQLite dump is empty'; found=1; fi
+if [ -d "$payload/files" ]; then found=1; fi
+[ "$found" -eq 1 ] || die 'archive contains no backup data'
+if [ "$check_pg" -eq 1 ] && [ -f "$payload/postgresql.sql" ]; then
+  command -v docker >/dev/null 2>&1 || die 'docker is required for --check-postgres'
+  docker run --rm -i postgres:17 sh -c 'set -eu; initdb -D /tmp/pgdata >/dev/null; pg_ctl -D /tmp/pgdata -o "-c listen_addresses=\x27\x27" -w start >/dev/null; createdb verify_db; psql -v ON_ERROR_STOP=1 -d verify_db; count=$(psql -d verify_db -Atc "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN (\x27pg_catalog\x27,\x27information_schema\x27)"); [ "$count" -gt 0 ]' < "$payload/postgresql.sql" >/dev/null || die 'PostgreSQL restore verification failed'
+  printf '%s\n' 'PostgreSQL restore check passed.'
+fi
+printf '%s\n' 'Backup archive and dump checks passed.'

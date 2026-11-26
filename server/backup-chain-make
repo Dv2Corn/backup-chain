@@ -1,0 +1,74 @@
+#!/bin/sh
+set -eu
+umask 077
+
+CONFIG=${BC_CONFIG:-/etc/backup-chain.conf}
+die() { printf '%s\n' "backup-chain-make: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+
+[ -r "$CONFIG" ] || die "cannot read config: $CONFIG"
+OUT_DIR='' RECIPIENTS='' FILES='' PG_DSN='' PG_CONTAINER='' PG_DATABASE='' SQLITE_DB='' KEEP_DAYS=7
+while IFS= read -r line || [ -n "$line" ]; do
+  case $line in ''|'#'*) continue;; *=*) key=${line%%=*}; value=$(trim "${line#*=}");; *) die 'invalid config line';; esac
+  case $key in
+    OUT_DIR|RECIPIENTS|FILES|PG_DSN|PG_CONTAINER|PG_DATABASE|SQLITE_DB|KEEP_DAYS)
+      eval "seen=\${seen_${key}:-}"
+      [ -z "$seen" ] || die "duplicate config key: $key"
+      eval "seen_${key}=1"
+      ;;
+  esac
+  case $key in
+    OUT_DIR) OUT_DIR=$value;; RECIPIENTS) RECIPIENTS=$value;; FILES) FILES=$value;;
+    PG_DSN) PG_DSN=$value;; PG_CONTAINER) PG_CONTAINER=$value;; PG_DATABASE) PG_DATABASE=$value;;
+    SQLITE_DB) SQLITE_DB=$value;; KEEP_DAYS) KEEP_DAYS=$value;;
+    *) die "unknown config key: $key";;
+  esac
+done < "$CONFIG"
+[ -n "$OUT_DIR" ] && [ -n "$RECIPIENTS" ] || die 'OUT_DIR and RECIPIENTS are required'
+case $OUT_DIR in /*) :;; *) die 'OUT_DIR must be an absolute path';; esac
+case $OUT_DIR in *"'"*|*"\\"*|*" "*) die 'OUT_DIR contains unsupported characters';; esac
+case $RECIPIENTS in /*) :;; *) die 'RECIPIENTS must be an absolute path';; esac
+case $RECIPIENTS in *"'"*|*"\\"*|*" "*) die 'RECIPIENTS contains unsupported characters';; esac
+case $KEEP_DAYS in ''|*[!0-9]*) die 'KEEP_DAYS must be a positive integer';; esac
+[ "$KEEP_DAYS" -gt 0 ] || die 'KEEP_DAYS must be a positive integer'
+[ -n "$PG_DSN$PG_CONTAINER$SQLITE_DB$FILES" ] || die 'configure at least one data source'
+need age; need rsync; need sha256sum
+[ -z "$PG_DSN" ] || need pg_dump
+[ -z "$PG_CONTAINER" ] || need docker
+[ -z "$SQLITE_DB" ] || need sqlite3
+mkdir -p "$OUT_DIR"
+[ ! -d "$RECIPIENTS" ] || die 'RECIPIENTS must name a file'
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/backup-chain.XXXXXX") || die 'mktemp failed'
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+stamp=$(date -u '+%Y%m%dT%H%M%SZ')
+while [ -e "$OUT_DIR/$stamp.tar.gz.age" ] || [ -e "$OUT_DIR/$stamp.tar.gz.age.tmp" ]; do stamp="$stamp-$$"; done
+payload=$tmp/payload
+mkdir "$payload"
+
+if [ -n "$PG_DSN" ]; then pg_dump --no-owner --no-acl "$PG_DSN" > "$payload/postgresql.sql" || die 'pg_dump failed'
+elif [ -n "$PG_CONTAINER" ]; then
+  [ -n "$PG_DATABASE" ] || die 'PG_DATABASE is required with PG_CONTAINER'
+  docker exec "$PG_CONTAINER" pg_dump --no-owner --no-acl "$PG_DATABASE" > "$payload/postgresql.sql" || die 'container pg_dump failed'
+fi
+if [ -n "$SQLITE_DB" ]; then sqlite3 "$SQLITE_DB" ".backup '$payload/sqlite.db'" || die 'sqlite backup failed'; fi
+if [ -n "$FILES" ]; then
+  mkdir "$payload/files"
+  # FILES is a whitespace-separated list of paths; spaces in individual names are unsupported.
+  for path in $FILES; do
+    [ -e "$path" ] || die "file path does not exist: $path"
+    case $path in /*) rel=${path#/};; *) rel=$path;; esac
+    case /$rel/ in */../*|*/./*) die "unsafe file path: $path";; esac
+    mkdir -p "$payload/files/$(dirname "$rel")"
+    cp -R "$path" "$payload/files/$rel"
+  done
+fi
+tar -czf "$tmp/$stamp.tar.gz" -C "$tmp" payload || die 'archive creation failed'
+archive=$tmp/$stamp.tar.gz
+age -R "$RECIPIENTS" -o "$OUT_DIR/$stamp.tar.gz.age.tmp" "$archive" || die 'age encryption failed'
+mv "$OUT_DIR/$stamp.tar.gz.age.tmp" "$OUT_DIR/$stamp.tar.gz.age"
+hash=$(sha256sum "$OUT_DIR/$stamp.tar.gz.age" | awk '{print $1}')
+printf '%s %s\n' "$stamp.tar.gz.age" "$hash" > "$OUT_DIR/latest.tmp"
+mv "$OUT_DIR/latest.tmp" "$OUT_DIR/latest"
+find "$OUT_DIR" -type f -name '*.tar.gz.age' ! -name "$stamp.tar.gz.age" -mtime "+$KEEP_DAYS" -exec rm -f {} \;

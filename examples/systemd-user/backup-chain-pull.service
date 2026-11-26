@@ -1,0 +1,6 @@
+[Unit]
+Description=Pull encrypted backup-chain archive
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/backup-chain-pull

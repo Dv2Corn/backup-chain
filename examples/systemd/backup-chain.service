@@ -1,0 +1,6 @@
+[Unit]
+Description=Create encrypted backup-chain archive
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/backup-chain-make

@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+umask 077
+CONFIG=${BC_CONFIG:-"${HOME:-}/.config/backup-chain.conf"}
+die() { printf '%s\n' "backup-chain-pull: $*" >&2; exit 1; }
+trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+[ -r "$CONFIG" ] || die "cannot read config: $CONFIG"
+SERVER='' REMOTE_DIR='' LOCAL_DIR='' NAS_PATH='' NAS_SSH='' MAX_AGE_HOURS=36 KEEP_DAYS=14 ALERT_CMD=''
+while IFS= read -r line || [ -n "$line" ]; do
+  case $line in ''|'#'*) continue;; *=*) key=${line%%=*}; value=$(trim "${line#*=}");; *) die 'invalid config line';; esac
+  case $key in
+    SERVER|REMOTE_DIR|LOCAL_DIR|NAS_PATH|NAS_SSH|MAX_AGE_HOURS|KEEP_DAYS|ALERT_CMD)
+      eval "seen=\${seen_${key}:-}"
+      [ -z "$seen" ] || die "duplicate config key: $key"
+      eval "seen_${key}=1"
+      ;;
+  esac
+  case $key in
+    SERVER) SERVER=$value;; REMOTE_DIR) REMOTE_DIR=$value;; LOCAL_DIR) LOCAL_DIR=$value;;
+    NAS_PATH) NAS_PATH=$value;; NAS_SSH) NAS_SSH=$value;; MAX_AGE_HOURS) MAX_AGE_HOURS=$value;;
+    KEEP_DAYS) KEEP_DAYS=$value;; ALERT_CMD) ALERT_CMD=$value;; *) die "unknown config key: $key";;
+  esac
+done < "$CONFIG"
+[ -n "$SERVER" ] && [ -n "$REMOTE_DIR" ] && [ -n "$LOCAL_DIR" ] || die 'SERVER, REMOTE_DIR and LOCAL_DIR are required'
+case $KEEP_DAYS:$MAX_AGE_HOURS in *[!0-9:]*) die 'KEEP_DAYS and MAX_AGE_HOURS must be integers';; esac
+[ "$KEEP_DAYS" -gt 0 ] && [ "$MAX_AGE_HOURS" -gt 0 ] || die 'KEEP_DAYS and MAX_AGE_HOURS must be positive'
+mkdir -p "$LOCAL_DIR"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/backup-chain-pull.XXXXXX") || die 'mktemp failed'
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+case $REMOTE_DIR in /*) :;; *) die 'REMOTE_DIR must be an absolute path';; esac
+case $REMOTE_DIR in *"'"*|*"\\"*) die 'REMOTE_DIR contains unsupported characters';; esac
+# REMOTE_DIR is validated above and all interpolated values are quoted as one remote command.
+# shellcheck disable=SC2029
+if ! ssh "$SERVER" "cat '$REMOTE_DIR/latest'" > "$tmp/latest"; then die 'cannot read remote latest'; fi
+IFS=' ' read -r name expected extra < "$tmp/latest" || die 'invalid latest file'
+[ -z "${extra:-}" ] || die 'invalid latest file format'
+case $name in ''|*[!A-Za-z0-9_.-]*) die 'unsafe backup name';; esac
+case $expected in ''|*[!0-9a-fA-F]*) die 'invalid sha256';; esac
+[ "${#expected}" -eq 64 ] || die 'invalid sha256 length'
+case $name in *.tar.gz.age) :;; *) die 'unexpected backup filename';; esac
+rsync -a -e ssh "$SERVER:$REMOTE_DIR/$name" "$tmp/$name" || die 'cannot fetch backup'
+if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$tmp/$name" | awk '{print $1}')
+else actual=$(shasum -a 256 "$tmp/$name" | awk '{print $1}'); fi
+[ "$actual" = "$expected" ] || die 'sha256 mismatch'
+now=$(date +%s)
+stamp=${name%%.*}
+case $stamp in ????????T??????Z) :;; *) die 'backup filename has invalid timestamp';; esac
+backup_epoch=$(date -u -j -f '%Y%m%dT%H%M%SZ' "$stamp" +%s 2>/dev/null || date -u -d "${stamp%Z}" +%s 2>/dev/null) || die 'cannot parse backup timestamp'
+age_seconds=$((now - backup_epoch))
+[ "$age_seconds" -ge 0 ] || age_seconds=0
+mkdir -p "$LOCAL_DIR"
+cp "$tmp/$name" "$LOCAL_DIR/$name.tmp"
+mv "$LOCAL_DIR/$name.tmp" "$LOCAL_DIR/$name"
+printf '%s %s\n' "$name" "$expected" > "$LOCAL_DIR/latest.tmp"
+mv "$LOCAL_DIR/latest.tmp" "$LOCAL_DIR/latest"
+if [ -n "$NAS_PATH" ]; then
+  if [ -n "$NAS_SSH" ]; then rsync -a "$LOCAL_DIR/$name" "$NAS_SSH:$NAS_PATH/"; else
+    [ -d "$NAS_PATH" ] || die 'NAS_PATH is not a mounted directory'
+    cp "$LOCAL_DIR/$name" "$NAS_PATH/$name.tmp" && mv "$NAS_PATH/$name.tmp" "$NAS_PATH/$name"
+  fi
+  if [ -n "$NAS_SSH" ]; then rsync -a "$LOCAL_DIR/latest" "$NAS_SSH:$NAS_PATH/"; else cp "$LOCAL_DIR/latest" "$NAS_PATH/latest.tmp" && mv "$NAS_PATH/latest.tmp" "$NAS_PATH/latest"; fi
+fi
+find "$LOCAL_DIR" -type f -name '*.tar.gz.age' ! -name "$name" -mtime "+$KEEP_DAYS" -exec rm -f {} \;
+if [ "$age_seconds" -gt "$((MAX_AGE_HOURS * 3600))" ]; then
+  age_hours=$((age_seconds / 3600))
+  message="backup-chain: latest backup is ${age_hours}h old (limit ${MAX_AGE_HOURS}h)"
+  if [ -n "$ALERT_CMD" ]; then sh -c "$ALERT_CMD" -- "$message"
+  else printf '%s\n' "$message" >&2; fi
+fi
