@@ -3,4 +3,6 @@ Description=Create encrypted backup-chain archive
 
 [Service]
 Type=oneshot
+# A hung run blocks every later one; systemd kills it after this.
+TimeoutStartSec=30min
 ExecStart=/usr/local/sbin/backup-chain-make

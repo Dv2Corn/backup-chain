@@ -16,13 +16,15 @@ cat > "$TMP/bin/rsync" <<'EOF'
 #!/bin/sh
 set -eu
 last=; args=
-for a do case $a in -*) ;; ssh) ;; *) args="$args $last"; last=$a;; esac; done
+for a do case $a in -*) ;; ssh|ssh\ *) ;; *) args="$args $last"; last=$a;; esac; done
 for src in $args; do cp "${src#*:}" "${last#*:}"; done
 EOF
 cat > "$TMP/bin/ssh" <<'EOF'
 #!/bin/sh
 set -eu
 [ -e "$TEST_ROOT/server-down" ] && { echo 'ssh: connect: refused' >&2; exit 255; }
+printf '%s\n' "$*" >> "$TEST_ROOT/ssh-args"
+while [ "$1" = -o ]; do shift 2; done
 shift; sh -c "$1"
 EOF
 printf '#!/bin/sh\nprintf "CREATE TABLE secret_sample (id integer);\\n"\n' > "$TMP/bin/pg_dump"
@@ -88,4 +90,5 @@ if BC_CONFIG="$TMP/bad.conf" "$ROOT/server/backup-chain-make" 2>/dev/null; then 
 printf 'OUT_DIR=%s\nOUT_DIR=/tmp\nRECIPIENTS=%s\nPG_DSN=x\n' "$TMP/remote" "$TMP/recipients" > "$TMP/bad.conf"
 if BC_CONFIG="$TMP/bad.conf" "$ROOT/server/backup-chain-make" 2>/dev/null; then fail 'duplicate key accepted'; fi
 
+grep -q 'ConnectTimeout=' "$TEST_ROOT/ssh-args" || fail 'pull must give ssh a connect timeout'
 printf '%s\n' 'backup-chain tests passed'

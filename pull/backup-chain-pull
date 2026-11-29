@@ -45,14 +45,18 @@ case $REMOTE_DIR in /*) :;; *) die 'REMOTE_DIR must be an absolute path';; esac
 case $REMOTE_DIR in *"'"*|*"\\"*) die 'REMOTE_DIR contains unsupported characters';; esac
 # REMOTE_DIR is validated above and all interpolated values are quoted as one remote command.
 # shellcheck disable=SC2029
-if ! ssh "$SERVER" "cat '$REMOTE_DIR/latest'" > "$tmp/latest"; then die 'cannot read remote latest'; fi
+# A server that accepts TCP but never answers would hang ssh forever, and the freshness alert below
+# would never run: every ssh gets a connect timeout and keepalives.
+SSH_OPTS='-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4'
+# shellcheck disable=SC2086
+if ! ssh $SSH_OPTS "$SERVER" "cat '$REMOTE_DIR/latest'" > "$tmp/latest"; then die 'cannot read remote latest'; fi
 IFS=' ' read -r name expected extra < "$tmp/latest" || die 'invalid latest file'
 [ -z "${extra:-}" ] || die 'invalid latest file format'
 case $name in ''|*[!A-Za-z0-9_.-]*) die 'unsafe backup name';; esac
 case $expected in ''|*[!0-9a-fA-F]*) die 'invalid sha256';; esac
 [ "${#expected}" -eq 64 ] || die 'invalid sha256 length'
 case $name in *.tar.gz.age) :;; *) die 'unexpected backup filename';; esac
-rsync -a -e ssh "$SERVER:$REMOTE_DIR/$name" "$tmp/$name" || die 'cannot fetch backup'
+rsync -a -e "ssh $SSH_OPTS" "$SERVER:$REMOTE_DIR/$name" "$tmp/$name" || die 'cannot fetch backup'
 if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$tmp/$name" | awk '{print $1}')
 else actual=$(shasum -a 256 "$tmp/$name" | awk '{print $1}'); fi
 [ "$actual" = "$expected" ] || die 'sha256 mismatch'
@@ -69,7 +73,7 @@ printf '%s %s\n' "$name" "$expected" > "$LOCAL_DIR/latest.tmp"
 mv "$LOCAL_DIR/latest.tmp" "$LOCAL_DIR/latest"
 if [ -n "$NAS_PATH" ]; then
   if [ -n "$NAS_SSH" ]; then
-    rsync -a "$LOCAL_DIR/$name" "$LOCAL_DIR/latest" "$NAS_SSH:$NAS_PATH/" || die 'NAS copy failed'
+    rsync -a -e "ssh $SSH_OPTS" "$LOCAL_DIR/$name" "$LOCAL_DIR/latest" "$NAS_SSH:$NAS_PATH/" || die 'NAS copy failed'
   else
     [ -d "$NAS_PATH" ] || die 'NAS_PATH is not a mounted directory'
     { cp "$LOCAL_DIR/$name" "$NAS_PATH/$name.tmp" && mv "$NAS_PATH/$name.tmp" "$NAS_PATH/$name" &&
