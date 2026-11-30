@@ -2,7 +2,7 @@
 set -eu
 umask 077
 CONFIG=${BC_CONFIG:-"${HOME:-}/.config/backup-chain.conf"}
-ALERTS_READY=0
+ALERTS_READY=0 ALERT_CMD=''  # ALERT_CMD comes only from the config, never from the environment
 # Alerts go to ALERT_CMD (gets the message as $1) and/or Telegram (BC_TELEGRAM_TOKEN, BC_TELEGRAM_CHAT).
 alert() {
   printf '%s\n' "$1" >&2
@@ -13,8 +13,9 @@ alert() {
       curl -fsS -K - --data-urlencode "chat_id=$BC_TELEGRAM_CHAT" --data-urlencode "text=$1" >/dev/null || :
   fi
 }
-# Once the config is read, every failure (server down, bad hash) is an alert, not only a log line.
-die() { if [ "$ALERTS_READY" = 1 ]; then alert "backup-chain-pull failed: $*"; else printf '%s\n' "backup-chain-pull: $*" >&2; fi; exit 1; }
+# Once the config is read, every failure (server down, bad hash) is an alert, not only a log line;
+# Telegram from the environment alerts even before that (a missing or broken config must not be silent).
+die() { if [ "$ALERTS_READY" = 1 ] || { [ -n "${BC_TELEGRAM_TOKEN:-}" ] && [ -n "${BC_TELEGRAM_CHAT:-}" ]; }; then alert "backup-chain-pull failed: $*"; else printf '%s\n' "backup-chain-pull: $*" >&2; fi; exit 1; }
 trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 [ -r "$CONFIG" ] || die "cannot read config: $CONFIG"
 SERVER='' REMOTE_DIR='' LOCAL_DIR='' NAS_PATH='' NAS_SSH='' MAX_AGE_HOURS=36 KEEP_DAYS=14 ALERT_CMD=''

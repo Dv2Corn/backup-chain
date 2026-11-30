@@ -84,6 +84,11 @@ grep -q 'chat_id=42' "$TMP/telegram" || fail 'no Telegram alert'
 grep -q SECRET123 "$TMP/curl-config" || fail 'token not passed to curl'
 rm -f "$TMP/server-down"
 
+# 7b. Telegram alerts even when the config itself cannot be read.
+: > "$TMP/telegram"
+BC_TELEGRAM_TOKEN=SECRET123 BC_TELEGRAM_CHAT=43 BC_CONFIG="$TMP/missing.conf" "$ROOT/pull/backup-chain-pull" 2>/dev/null && fail 'pull succeeded without a config'
+grep -q 'chat_id=43' "$TMP/telegram" && grep -q 'cannot read config' "$TMP/telegram" || fail 'no Telegram alert for a missing config'
+
 # 8. Unknown and duplicate config keys are refused before any work.
 printf 'OUT_DIR=%s\nRECIPIENTS=%s\nPG_DSN=x\nSURPRISE=yes\n' "$TMP/remote" "$TMP/recipients" > "$TMP/bad.conf"
 if BC_CONFIG="$TMP/bad.conf" "$ROOT/server/backup-chain-make" 2>/dev/null; then fail 'unknown key accepted'; fi

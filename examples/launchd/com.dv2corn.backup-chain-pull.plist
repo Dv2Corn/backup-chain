@@ -5,4 +5,12 @@
   <key>ProgramArguments</key><array><string>/usr/local/bin/backup-chain-pull</string></array>
   <key>StartInterval</key><integer>3600</integer>
   <key>RunAtLoad</key><true/>
+  <!-- launchd keeps no log by itself: without this, errors before an alert is possible are lost -->
+  <key>StandardErrorPath</key><string>/tmp/backup-chain-pull.log</string>
+  <!-- launchd does not read your shell profile: set the PATH (age, rsync) and Telegram variables here; the token makes this file a secret: chmod 600 -->
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>BC_TELEGRAM_TOKEN</key><string>123456:replace-me</string>
+    <key>BC_TELEGRAM_CHAT</key><string>123456789</string>
+  </dict>
 </dict></plist>
